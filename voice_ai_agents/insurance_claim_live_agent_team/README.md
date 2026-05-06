@@ -127,3 +127,51 @@ http://127.0.0.1:4177/index.html
 ```
 
 Use the microphone button to start a live claim conversation, or type into the text box if microphone access is unavailable.
+
+## Local deterministic demo mode
+
+If no Gemini API key is configured, the app can run in local deterministic demo mode.
+
+This mode uses synthetic claim scenarios and deterministic rules so contributors can test the FNOL workflow without live voice credentials.
+
+It does not call Gemini and does not simulate live model output.
+
+To run demo mode, leave `GOOGLE_API_KEY` and `GEMINI_API_KEY` unset or set `FNOL_DEMO_MODE=True`, then start the server:
+
+```bash
+python -m uvicorn live_demo.server:app --reload --host 127.0.0.1 --port 4177
+```
+
+The UI will show:
+
+```text
+Mode: Local deterministic demo
+```
+
+Use the typed input box to enter a synthetic claimant turn. The backend will update the transcript, extracted claim facts, missing items, routing suggestion, next best question, and safety/escalation flags with local deterministic rules.
+
+Included demo scenarios:
+
+- Home water damage
+- Auto collision
+- Theft / property loss
+- Travel claim
+- Medical reimbursement
+- Unclear claim
+
+To run live Gemini / ADK mode, configure a key in `.env` and restart the backend:
+
+```bash
+GOOGLE_GENAI_USE_VERTEXAI=False
+GOOGLE_API_KEY=your-google-api-key
+```
+
+When credentials are available and demo mode is not forced, the existing Gemini Live and ADK graph path remains active for voice and typed intake.
+
+Demo mode limitations:
+
+- Uses synthetic examples only.
+- Uses simple deterministic extraction, not natural-language model reasoning.
+- Does not use microphone capture or live audio responses.
+- Does not determine coverage, payment, approval, denial, liability, or legal outcomes.
+- Produces routing suggestions and intake packets for local exploration and contribution testing.

@@ -31,6 +31,7 @@ let nextPlaybackTime = 0;
 let sessionId = null;
 let state = null;
 let closeAfterAgentTurn = false;
+let modeLabel = "";
 
 const initialFields = [
   { title: "Identity", fields: [["claimant", "Claimant name"], ["policy", "Policy number"], ["contact", "Contact method"]] },
@@ -434,9 +435,10 @@ async function createSession() {
   try {
     const payload = await api("/api/sessions", { method: "POST" });
     sessionId = payload.session_id;
+    modeLabel = payload.mode || "";
     setState(payload.state);
     modelLabel.innerHTML = `<span class="dot ok"></span> ${escapeHtml(payload.model)}`;
-    callStatus.textContent = payload.has_api_key ? "Active - API connected" : "API key required";
+    callStatus.textContent = payload.has_api_key ? "Active - API connected" : "Active - deterministic demo";
     textInput.disabled = false;
     textInput.focus();
   } catch (error) {
@@ -456,16 +458,17 @@ async function sendClaimantTurn(text) {
     return;
   }
   upsertStreamingTurn("Claimant", text, true);
-  callStatus.textContent = "Processing with Gemini";
+  callStatus.textContent = modeLabel.includes("Local deterministic demo") ? "Processing deterministic demo" : "Processing with Gemini";
   textInput.disabled = true;
   try {
     const payload = await api("/api/message", {
       method: "POST",
       body: JSON.stringify({ session_id: sessionId, text }),
     });
+    modeLabel = payload.mode || modeLabel;
     setState(payload.state);
     modelLabel.innerHTML = `<span class="dot ok"></span> ${escapeHtml(payload.model)}`;
-    callStatus.textContent = "Active - API connected";
+    callStatus.textContent = payload.has_api_key ? "Active - API connected" : "Active - deterministic demo";
   } catch (error) {
     callStatus.textContent = "API error";
     appendLocalError(error.message);

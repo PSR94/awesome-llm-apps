@@ -57,6 +57,12 @@ from agent import (  # noqa: E402
     build_initial_workflow_state,
     run_claim_workflow,
 )
+from demo import (  # noqa: E402
+    DEMO_MODE_LABEL,
+    is_demo_mode_enabled,
+    load_demo_scenarios,
+    run_demo_turn,
+)
 from schemas import ClaimClassification, ClaimNarrative  # noqa: E402
 
 LIVE_MODEL = os.getenv("FNOL_GEMINI_LIVE_MODEL", "gemini-3.1-flash-live-preview")
@@ -73,6 +79,8 @@ class SessionResponse(BaseModel):
     session_id: str
     model: str
     has_api_key: bool
+    mode: str
+    demo_scenarios: list[dict[str, Any]] = []
     state: dict[str, Any]
 
 
@@ -97,7 +105,15 @@ app.add_middleware(
 
 
 def _has_api_key() -> bool:
-    return bool(os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY"))
+    placeholders = {"", "replace-me", "your-google-api-key", "your-gemini-api-key"}
+    return any(
+        str(os.getenv(key, "")).strip().lower() not in placeholders
+        for key in ("GOOGLE_API_KEY", "GEMINI_API_KEY")
+    )
+
+
+def _demo_mode() -> bool:
+    return is_demo_mode_enabled(os.environ)
 
 
 def _client():
@@ -183,14 +199,18 @@ def _join(items: list[str], fallback: str) -> str:
     return ", ".join(items) if items else fallback
 
 
-def _field(label: str, value: Any, source: str = "Gemini extraction", urgent: bool = False) -> dict[str, str]:
+def _workflow_source() -> str:
+    return "Deterministic demo rules" if _demo_mode() else "Gemini extraction"
+
+
+def _field(label: str, value: Any, source: str | None = None, urgent: bool = False) -> dict[str, str]:
     status = _status(value, urgent=urgent)
     display = value if status != "missing" else f"Missing: {label.lower()}"
     return {
         "label": label,
         "value": str(display),
         "status": status,
-        "source": "-" if status == "missing" else source,
+        "source": "-" if status == "missing" else source or _workflow_source(),
     }
 
 
@@ -212,9 +232,13 @@ def _events(
     events: list[dict[str, str]] = [
         {
             "tone": "success",
-            "title": "Gemini extraction complete",
-            "detail": f"Updated structured claim facts using {MODEL}.",
-            "rule": "LLM-001",
+            "title": "Deterministic demo update complete" if _demo_mode() else "Gemini extraction complete",
+            "detail": (
+                "Updated structured claim facts using local deterministic demo rules."
+                if _demo_mode()
+                else f"Updated structured claim facts using {MODEL}."
+            ),
+            "rule": "DEMO-001" if _demo_mode() else "LLM-001",
         }
     ]
     if validation.get("missing_fields"):
@@ -343,7 +367,7 @@ def _ui_state(
             _field(
                 "Injuries",
                 injury_text,
-                source="Gemini extraction + safety gate",
+                source=f"{_workflow_source()} + safety gate",
                 urgent=bool(positive_safety_items),
             )
         ),
@@ -386,7 +410,8 @@ def _ui_state(
             "Next best action": _next_question(validation, coverage, fraud_gate),
         },
         "packet_markdown": packet["markdown"],
-        "model": MODEL,
+        "model": DEMO_MODE_LABEL if _demo_mode() else MODEL,
+        "mode": DEMO_MODE_LABEL if _demo_mode() else "Mode: Gemini Live / ADK",
     }
 
 
@@ -426,10 +451,13 @@ async def _process_with_adk_graph(
     *,
     add_claimant_facing_reply: bool,
 ) -> dict[str, Any]:
-    workflow = await run_claim_workflow(
-        _claimant_text(session),
-        session_id=session.session_id,
-    )
+    if _demo_mode():
+        workflow = run_demo_turn(session.normalized_claim, _claimant_text(session))
+    else:
+        workflow = await run_claim_workflow(
+            _claimant_text(session),
+            session_id=session.session_id,
+        )
     if add_claimant_facing_reply:
         packet = workflow["claim_intake_packet"]
         session.transcript.append({"speaker": "Agent", "text": packet["claimant_next_message"]})
@@ -438,7 +466,12 @@ async def _process_with_adk_graph(
 
 @app.get("/api/health")
 def health() -> dict[str, Any]:
-    return {"ok": True, "model": MODEL, "has_api_key": _has_api_key()}
+    return {
+        "ok": True,
+        "model": DEMO_MODE_LABEL if _demo_mode() else MODEL,
+        "has_api_key": _has_api_key(),
+        "mode": DEMO_MODE_LABEL if _demo_mode() else "Mode: Gemini Live / ADK",
+    }
 
 
 @app.post("/api/sessions", response_model=SessionResponse)
@@ -447,11 +480,15 @@ def create_session() -> SessionResponse:
     session.transcript.append(
         {
             "speaker": "Agent",
-            "text": "I can start the claim while we talk. First, are you and everyone else in a safe place?",
+            "text": (
+                "Mode: Local deterministic demo. Type a synthetic claim scenario or claimant turn, and I will update the FNOL packet with deterministic rules."
+                if _demo_mode()
+                else "I can start the claim while we talk. First, are you and everyone else in a safe place?"
+            ),
         }
     )
     sessions[session.session_id] = session
-    workflow = build_initial_workflow_state()
+    workflow = run_demo_turn(None, "") if _demo_mode() else build_initial_workflow_state()
     session.normalized_claim = workflow["normalized_claim"]
     session.classification = workflow["claim_classification"]
     session.route = workflow["fraud_safety_gate"]["final_routing_decision"]
@@ -465,16 +502,22 @@ def create_session() -> SessionResponse:
         [
             {
                 "tone": "warning",
-                "title": "Waiting for claimant facts",
-                "detail": "The ADK graph is ready to process claimant facts.",
-                "rule": "SESSION-001",
+                "title": "Waiting for synthetic claimant facts" if _demo_mode() else "Waiting for claimant facts",
+                "detail": (
+                    "Local deterministic demo rules are ready; no Gemini call will be made."
+                    if _demo_mode()
+                    else "The ADK graph is ready to process claimant facts."
+                ),
+                "rule": "DEMO-SESSION" if _demo_mode() else "SESSION-001",
             }
         ],
     )
     return SessionResponse(
         session_id=session.session_id,
-        model=MODEL,
+        model=DEMO_MODE_LABEL if _demo_mode() else MODEL,
         has_api_key=_has_api_key(),
+        mode=DEMO_MODE_LABEL if _demo_mode() else "Mode: Gemini Live / ADK",
+        demo_scenarios=load_demo_scenarios() if _demo_mode() else [],
         state=state,
     )
 
@@ -491,8 +534,10 @@ async def message(request: MessageRequest) -> SessionResponse:
     state = await _process_with_adk_graph(session, add_claimant_facing_reply=True)
     return SessionResponse(
         session_id=session.session_id,
-        model=MODEL,
+        model=DEMO_MODE_LABEL if _demo_mode() else MODEL,
         has_api_key=_has_api_key(),
+        mode=DEMO_MODE_LABEL if _demo_mode() else "Mode: Gemini Live / ADK",
+        demo_scenarios=load_demo_scenarios() if _demo_mode() else [],
         state=state,
     )
 
@@ -523,7 +568,7 @@ async def live_voice(websocket: WebSocket) -> None:
         await websocket.send_json(
             {
                 "type": "error",
-                "message": f"Missing GOOGLE_API_KEY. Add it to {APP_DIR / '.env'} and restart the backend.",
+                "message": "Mode: Local deterministic demo is active. Live voice requires GOOGLE_API_KEY; use typed input for this demo session.",
             }
         )
         await websocket.close()
